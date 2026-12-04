@@ -1,0 +1,38 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: automl-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000
+      - MAX_UPLOAD_MB=20
+      - MAX_ROWS_SAMPLE=50000
+      - JOB_TIMEOUT_SECONDS=300
+      - MODEL_TIMEOUT_SECONDS=60
+      - JOB_RETENTION_HOURS=24
+      - JOBS_DIR=/app/data/jobs
+    volumes:
+      - ./data/jobs:/app/data/jobs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    container_name: automl-frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
