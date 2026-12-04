@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,12 +30,32 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         finally:
             manager.shutdown()
 
+    extra_kwargs: dict[str, Any] = {}
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        extra_kwargs["telemetry"] = {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        }
+
     app = FastAPI(
         title=settings.project_name,
         version="1.0.0",
         description="Automated CSV problem detection, preprocessing, multi-model training, and evaluation API.",
         lifespan=lifespan,
+        **extra_kwargs,
     )
+
+    @app.get("/", include_in_schema=False)
+    async def root() -> dict[str, str]:
+        return {
+            "service": settings.project_name,
+            "status": "ok",
+            "health": f"{settings.api_prefix}/health",
+            "docs": "/docs",
+        }
 
     allow_all = "*" in settings.cors_origins
     app.add_middleware(
