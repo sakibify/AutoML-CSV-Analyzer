@@ -9,30 +9,31 @@ A full-stack **Automated Machine Learning (AutoML)** web application. Upload a s
 ## Architecture
 
 ```text
- Browser (React + Vite + TypeScript + Tailwind + Recharts)
- +----------------------------------------------------------+
- |  Drag & Drop CSV Upload -> 5-Row Preview -> Result Page  |
- +----------------------------------------------------------+
-        | 1. POST /api/jobs (CSV)          ^ 4. GET /api/jobs/{id} (poll every 2s)
-        v                                  |
+ Browser (React + Vite + TypeScript + Tailwind + Recharts + react-hook-form)
+ +-------------------------------------------------------------------------+
+ |  CSV Upload -> 5-Row Preview -> Progress -> Results -> Live Predict Form |
+ +-------------------------------------------------------------------------+
+        | 1. POST /api/jobs            ^ 4. GET /api/jobs/{id} (2s)   | 5. POST /api/jobs/{id}/predict
+        v                              |                              v
  Backend Server (Python, FastAPI + Uvicorn)
- +-----------------------------------------------------------------------+
- |  API Endpoints -> validates CSV & returns job_id immediately (202)    |
- |        |                                                              |
- |        v  2. Background Worker (ThreadPool, Celery-ready interface)   |
- |  +-----------------------------------------------------------------+  |
- |  | ML Pipeline (scikit-learn, XGBoost, LightGBM)                   |  |
- |  |  a. Load CSV, sanitize filename, resolve target column          |  |
- |  |  b. Detect problem type: classification vs. regression          |  |
- |  |  c. Stratified/random 80/20 train/test split (random_state=42)  |  |
- |  |  d. Leak-free ColumnTransformer fit on train split only         |  |
- |  |  e. Train all registered models + 5-fold (or 3-fold) CV         |  |
- |  |  f. RandomizedSearchCV (n_iter=15) on top 2 models              |  |
- |  |  g. Evaluate on test set, rank, extract feature importances     |  |
- |  +-----------------------------------------------------------------+  |
- |        |                                                              |
- |        v  3. Persist status.json & result.json in data/jobs/<job_id>/ |
- +-----------------------------------------------------------------------+
+ +-----------------------------------------------------------------------------------------+
+ |  API Endpoints -> validates CSV & returns job_id immediately (202)                      |
+ |        |                                                                                |
+ |        v  2. Background Worker (ThreadPool, Celery-ready interface)                     |
+ |  +-----------------------------------------------------------------------------------+  |
+ |  | ML Pipeline (scikit-learn, XGBoost, LightGBM)                                     |  |
+ |  |  a. Load CSV, sanitize filename, resolve target & detect problem type             |  |
+ |  |  b. Stratified/random 80/20 split -> fit ColumnTransformer on train split only    |  |
+ |  |  c. Train models + CV -> RandomizedSearchCV (n_iter=15) on top 2 -> evaluate      |  |
+ |  |  d. Bundle unified Pipeline(preprocessor + model) without refitting on all data   |  |
+ |  +-----------------------------------------------------------------------------------+  |
+ |        |                                                                                |
+ |        v  3. Persist status.json, result.json, model.joblib, schema.json, meta.json     |
+ |              in data/jobs/<job_id>/ (signed with server HMAC)                           |
+ |                                                                                         |
+ |  Prediction Service: UUID4 check -> IP rate limit (60/min) -> LRU cache (8) / disk     |
+ |                      -> schema.json validation -> 1-row DataFrame inference             |
+ +-----------------------------------------------------------------------------------------+
 ```
 
 ---
@@ -50,16 +51,19 @@ AutoML-CSV-Analyzer/
 │   │       ├── detect.py          # CSV validation, target & problem type detection
 │   │       ├── preprocess.py      # 80/20 split + leak-free ColumnTransformer pipeline
 │   │       ├── train.py           # Modular model registry, CV, tuning & evaluation
-│   │       └── jobs.py            # Background JobManager & 24h cleanup
-│   ├── tests/                     # Pytest unit + end-to-end test suite
+│   │       ├── predict.py         # LRU-cached inference, schema validation & rate limiter
+│   │       └── jobs.py            # Background JobManager, artifact signing & 24h cleanup
+│   ├── tests/                     # Pytest unit, consistency, reload & security tests
 │   ├── requirements.txt
 │   └── Dockerfile
 ├── frontend/                      # Vite + React + TypeScript + Tailwind + Recharts
 │   ├── src/
 │   │   ├── api/client.ts
-│   │   ├── components/            # UploadPanel, ProgressPanel, ResultDashboard
+│   │   ├── components/            # UploadPanel, ProgressPanel, ResultDashboard, PredictSection
+│   │   ├── test/                  # Vitest component & UI copy/emoji audit tests
 │   │   ├── types/automl.ts
 │   │   └── utils/csvPreview.ts
+│   ├── e2e/                       # Playwright real-browser E2E tests
 │   ├── nginx.conf
 │   └── Dockerfile
 ├── sample_data/
@@ -113,11 +117,19 @@ npm run dev
 
 Open **`http://127.0.0.1:5173`** in your browser. Vite automatically proxies `/api/*` requests to `http://127.0.0.1:8000`.
 
-#### 3. Run Backend Tests
+#### 3. Run Tests
 
 ```bash
+# Backend (unit, schema, 20-row consistency, reload, traversal & rate-limit tests)
 cd backend
 pytest -v
+
+# Frontend (Vitest component tests + zero-emoji/copy audit)
+cd frontend
+npm test
+
+# Frontend real-browser E2E (Playwright)
+npm run test:e2e
 ```
 
 ---
@@ -181,6 +193,47 @@ Polls job execution state (`queued`, `running`, `done`, `failed`), live progress
   }
   ```
 
+### `GET /api/jobs/{job_id}/schema`
+Returns the input feature schema (`schema.json`) generated from the training split for the completed job.
+
+### `POST /api/jobs/{job_id}/predict`
+Validates raw input feature values against `schema.json`, builds a single-row DataFrame in training column order, and runs inference through the persisted `model.joblib` pipeline (LRU-cached in memory, lazy-loaded from disk).
+
+- **Request (`application/json`):**
+  ```json
+  {
+    "values": {
+      "sepal_length": 5.1,
+      "sepal_width": 3.5,
+      "petal_length": 1.4,
+      "petal_width": 0.2
+    }
+  }
+  ```
+- **Classification Response (`200`):**
+  ```json
+  {
+    "problem_type": "classification",
+    "prediction": "setosa",
+    "confidence": 0.992,
+    "probabilities": [
+      { "label": "setosa", "p": 0.992 },
+      { "label": "versicolor", "p": 0.008 },
+      { "label": "virginica", "p": 0.0 }
+    ],
+    "warnings": []
+  }
+  ```
+- **Regression Response (`200`):**
+  ```json
+  {
+    "problem_type": "regression",
+    "prediction": 152.3841,
+    "warnings": []
+  }
+  ```
+- **Error Responses:** `404` (`JOB_NOT_FOUND` / `JOB_EXPIRED`), `409` (`JOB_NOT_READY`), `422` (`{"errors": {"Age": "Enter a number"}}`), `429` (`RATE_LIMITED`).
+
 ### `DELETE /api/jobs/{job_id}`
 Cancels a queued or running job and marks it `failed` with `"Job was cancelled by user."`.
 
@@ -200,6 +253,8 @@ Returns service health and availability of optional gradient-boosting packages (
 | `JOB_TIMEOUT_SECONDS` | `300` | Overall wall-clock timeout per job (5 minutes) |
 | `MODEL_TIMEOUT_SECONDS` | `60` | Per-model timeout; exceeded models record `timed_out` |
 | `JOB_RETENTION_HOURS` | `24` | Automatic deletion age for `data/jobs/<job_id>/` |
+| `MODEL_CACHE_SIZE` | `8` | Max number of trained pipelines kept in the in-memory LRU cache |
+| `PREDICT_RATE_LIMIT_PER_MINUTE` | `60` | Per-IP sliding-window `/predict` request limit per minute |
 | `VITE_API_BASE_URL` | `""` | Frontend env var pointing to remote backend URL in production |
 
 ---

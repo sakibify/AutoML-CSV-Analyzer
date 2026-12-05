@@ -7,6 +7,10 @@ export default {
       fontFamily: {
         sans: ["Inter", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
       },
+      fontWeight: {
+        normal: "400",
+        semibold: "600",
+      },
     },
   },
   plugins: [],

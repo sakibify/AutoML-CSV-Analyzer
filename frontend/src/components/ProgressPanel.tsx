@@ -1,122 +1,90 @@
-import React, { useEffect, useState } from "react";
-import { Loader2, StopCircle } from "lucide-react";
+import React from "react";
+import { RotateCcw } from "lucide-react";
 import type { JobStatus } from "../types/automl";
 
 interface ProgressPanelProps {
-  jobId: string;
   fileName: string;
   status: JobStatus;
   progressMessage: string;
   onCancel: () => void;
 }
 
-const PIPELINE_STEPS = [
-  "Detect target & problem type",
-  "80/20 split & leak-free preprocessing",
-  "Train & cross-validate models",
-  "Tune top 2 models (RandomizedSearchCV)",
-  "Rank & extract feature importances",
-];
-
-function inferActiveStage(progress: string): number {
+function estimateProgressPercent(status: JobStatus, progress: string): number {
+  if (status === "queued") return 12;
   const text = progress.toLowerCase();
-  if (text.includes("feature importance") || text.includes("completed")) return 4;
-  if (text.includes("tuning")) return 3;
-  if (text.includes("training ")) return 2;
-  if (text.includes("splitting") || text.includes("preprocessing")) return 1;
-  return 0;
+  if (text.includes("completed")) return 100;
+  if (text.includes("feature importance")) return 90;
+  if (text.includes("tuning")) return 75;
+  const match = text.match(/\((\d+)\s*\/\s*(\d+)\)/);
+  if (match) {
+    const cur = Number(match[1]);
+    const total = Math.max(1, Number(match[2]));
+    return Math.min(70, Math.round(25 + (cur / total) * 45));
+  }
+  if (text.includes("splitting") || text.includes("preprocessing")) return 22;
+  return 18;
 }
 
 export const ProgressPanel: React.FC<ProgressPanelProps> = ({
-  jobId,
   fileName,
   status,
   progressMessage,
   onCancel,
 }) => {
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  const currentStage = inferActiveStage(progressMessage);
+  const statusWord = status === "queued" ? "Queued" : "Running";
+  const pct = estimateProgressPercent(status, progressMessage);
 
   return (
-    <div
-      data-testid="progress-panel"
-      className="mx-auto max-w-2xl rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900"
-    >
-      <div className="flex flex-col items-center text-center">
-        <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
-          <Loader2 className="h-8 w-8 animate-spin" />
+    <section data-testid="progress-panel" className="space-y-4">
+      <div className="card-surface p-6">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex min-w-0 items-center gap-2.5 text-sm">
+            <span className="inline-flex items-center rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-semibold text-[var(--fg)]">
+              {statusWord}
+            </span>
+            <span className="truncate font-semibold text-[var(--fg)]">{fileName}</span>
+            <span
+              data-testid="live-progress-message"
+              className="hidden truncate text-xs text-[var(--fg-muted)] sm:inline"
+            >
+              {progressMessage}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onCancel}
+            data-testid="cancel-job-button"
+            className="interactive-control inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-semibold text-[var(--fg)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-subtle)]"
+          >
+            <RotateCcw size={16} strokeWidth={1.5} />
+            <span>Reset</span>
+          </button>
         </div>
 
-        <span className="mt-4 inline-flex items-center rounded-full bg-indigo-100 px-3 py-1 text-xs font-semibold uppercase tracking-wider text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
-          {status === "queued" ? "Queued" : "Running on Backend Server"} • {elapsedSeconds}s
-        </span>
-
-        <h2 className="mt-3 text-xl font-bold text-slate-900 dark:text-white">
-          Analyzing {fileName}
-        </h2>
-
-        <p
-          data-testid="live-progress-message"
-          className="mt-2 text-sm font-medium text-indigo-600 dark:text-indigo-400"
-        >
-          {progressMessage || "Initializing ML pipeline..."}
-        </p>
-
-        <p className="mt-1 text-xs text-slate-400 dark:text-slate-500">Job ID: {jobId}</p>
+        <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
+          <div
+            className="h-full rounded-full bg-[var(--accent)] transition-all duration-300 ease-out"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
       </div>
 
-      {/* Stage Checklist */}
-      <div className="mt-7 space-y-2.5 border-t border-slate-100 pt-6 dark:border-slate-800">
-        {PIPELINE_STEPS.map((label, idx) => {
-          const isDone = idx < currentStage;
-          const isCurrent = idx === currentStage;
-          return (
-            <div
-              key={label}
-              className={`flex items-center gap-3 rounded-xl px-3.5 py-2 text-sm ${
-                isCurrent
-                  ? "bg-indigo-50/80 font-semibold text-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-200"
-                  : isDone
-                    ? "text-emerald-700 dark:text-emerald-400"
-                    : "text-slate-400 dark:text-slate-500"
-              }`}
-            >
-              <span
-                className={`flex h-5 w-5 items-center justify-center rounded-full text-xs font-bold ${
-                  isDone
-                    ? "bg-emerald-500 text-white"
-                    : isCurrent
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-300 dark:border-slate-700"
-                }`}
-              >
-                {isDone ? "✓" : idx + 1}
-              </span>
-              <span>{label}</span>
-            </div>
-          );
-        })}
+      {/* Skeleton Shimmer */}
+      <div className="grid gap-4 sm:grid-cols-2" aria-hidden="true">
+        <div className="card-surface space-y-3 p-6">
+          <div className="skeleton-shimmer h-3 w-24 rounded" />
+          <div className="skeleton-shimmer h-6 w-40 rounded" />
+        </div>
+        <div className="card-surface space-y-3 p-6">
+          <div className="skeleton-shimmer h-3 w-20 rounded" />
+          <div className="skeleton-shimmer h-7 w-28 rounded" />
+        </div>
       </div>
-
-      <div className="mt-7 flex justify-center">
-        <button
-          type="button"
-          onClick={onCancel}
-          data-testid="cancel-job-button"
-          className="inline-flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-5 py-2.5 text-sm font-semibold text-rose-700 transition hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50"
-        >
-          <StopCircle className="h-4 w-4" />
-          Cancel &amp; Reset
-        </button>
+      <div className="card-surface space-y-3 p-6" aria-hidden="true">
+        <div className="skeleton-shimmer h-3 w-28 rounded" />
+        <div className="skeleton-shimmer h-32 w-full rounded-lg" />
       </div>
-    </div>
+    </section>
   );
 };

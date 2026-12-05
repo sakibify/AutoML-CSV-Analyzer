@@ -42,6 +42,62 @@ export interface PredictionSamplePoint {
   predicted: number;
 }
 
+export interface NumericSchemaFeature {
+  name: string;
+  type: "numeric";
+  min: number;
+  max: number;
+  median: number;
+  step: number;
+  nullable: boolean;
+}
+
+export interface CategoricalSchemaFeature {
+  name: string;
+  type: "categorical";
+  categories: string[];
+  nullable: boolean;
+}
+
+export interface TextSchemaFeature {
+  name: string;
+  type: "text";
+  nullable: boolean;
+}
+
+export type SchemaFeature =
+  | NumericSchemaFeature
+  | CategoricalSchemaFeature
+  | TextSchemaFeature;
+
+export interface ModelSchema {
+  problem_type: ProblemType;
+  target_column: string;
+  classes?: string[];
+  features: SchemaFeature[];
+}
+
+export interface ClassProbabilityItem {
+  label: string;
+  p: number;
+}
+
+export interface ClassificationPredictResponse {
+  problem_type: "classification";
+  prediction: string;
+  confidence: number;
+  probabilities: ClassProbabilityItem[];
+  warnings: string[];
+}
+
+export interface RegressionPredictResponse {
+  problem_type: "regression";
+  prediction: number;
+  warnings: string[];
+}
+
+export type PredictResponse = ClassificationPredictResponse | RegressionPredictResponse;
+
 export interface AutoMLResult {
   problem_type: ProblemType;
   target_column: string;
@@ -54,6 +110,8 @@ export interface AutoMLResult {
   confusion_matrix?: ConfusionMatrixData | null;
   predictions_sample?: PredictionSamplePoint[] | null;
   warnings: string[];
+  schema?: ModelSchema | null;
+  predict_available?: boolean;
 }
 
 export interface JobStatusResponse {

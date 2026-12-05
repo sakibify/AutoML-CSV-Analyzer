@@ -1,26 +1,64 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Cpu, Moon, Sun } from "lucide-react";
-import { cancelJob, createAnalysisJob, pollJobStatus } from "./api/client";
+import { AlertCircle, Moon, RotateCcw, Sun } from "lucide-react";
+import {
+  ApiError,
+  cancelJob,
+  createAnalysisJob,
+  fetchJobSchema,
+  pollJobStatus,
+} from "./api/client";
+import { PredictSection } from "./components/PredictSection";
 import { ProgressPanel } from "./components/ProgressPanel";
 import { ResultDashboard } from "./components/ResultDashboard";
 import { UploadPanel } from "./components/UploadPanel";
-import type { AutoMLResult, F1Average, JobStatus } from "./types/automl";
+import type { AutoMLResult, F1Average, JobStatus, ModelSchema } from "./types/automl";
+
+function readInitialTheme(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const saved = window.localStorage?.getItem("automl-theme");
+    if (saved === "dark") return true;
+    if (saved === "light") return false;
+  } catch {
+    // Ignore storage access errors
+  }
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  );
+}
+
+function readInitialJobFromUrl(): string | null {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  const job = params.get("job");
+  return job && job.trim() ? job.trim() : null;
+}
+
+function syncJobToUrl(jobId: string | null): void {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (jobId) {
+    url.searchParams.set("job", jobId);
+  } else {
+    url.searchParams.delete("job");
+  }
+  window.history.replaceState({}, "", url.toString());
+}
 
 export const App: React.FC = () => {
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window !== "undefined") {
-      return window.localStorage.getItem("automl-theme") === "dark";
-    }
-    return false;
-  });
-
-  const [jobId, setJobId] = useState<string | null>(null);
-  const [fileName, setFileName] = useState<string>("");
+  const [darkMode, setDarkMode] = useState<boolean>(readInitialTheme);
+  const [jobId, setJobId] = useState<string | null>(readInitialJobFromUrl);
+  const [fileName, setFileName] = useState<string>("dataset.csv");
   const [f1Average, setF1Average] = useState<F1Average>("weighted");
-  const [jobStatus, setJobStatus] = useState<JobStatus | null>(null);
+  const [jobStatus, setJobStatus] = useState<JobStatus | null>(() =>
+    readInitialJobFromUrl() ? "running" : null
+  );
   const [progressMessage, setProgressMessage] = useState<string>("");
   const [result, setResult] = useState<AutoMLResult | null>(null);
+  const [schema, setSchema] = useState<ModelSchema | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isExpired, setIsExpired] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   const pollTimerRef = useRef<number | null>(null);
@@ -29,10 +67,13 @@ export const App: React.FC = () => {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add("dark");
-      window.localStorage.setItem("automl-theme", "dark");
     } else {
       root.classList.remove("dark");
-      window.localStorage.setItem("automl-theme", "light");
+    }
+    try {
+      window.localStorage?.setItem("automl-theme", darkMode ? "dark" : "light");
+    } catch {
+      // Ignore storage access errors
     }
   }, [darkMode]);
 
@@ -42,6 +83,10 @@ export const App: React.FC = () => {
       pollTimerRef.current = null;
     }
   };
+
+  useEffect(() => {
+    syncJobToUrl(jobId);
+  }, [jobId]);
 
   useEffect(() => {
     if (!jobId || jobStatus === "done" || jobStatus === "failed") {
@@ -60,19 +105,34 @@ export const App: React.FC = () => {
 
         if (state.status === "done" && state.result) {
           setResult(state.result);
+          if (state.result.schema) {
+            setSchema(state.result.schema);
+          } else if (state.result.predict_available) {
+            try {
+              const fetchedSchema = await fetchJobSchema(jobId);
+              if (!cancelled) setSchema(fetchedSchema);
+            } catch {
+              // Ignore optional schema fallback failure
+            }
+          }
           stopPolling();
         } else if (state.status === "failed") {
-          setError(state.error || "Model training job failed.");
+          setError(state.error || "Failed");
           setJobId(null);
           setJobStatus(null);
           stopPolling();
         }
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Failed to poll job status.");
+        stopPolling();
+        if (err instanceof ApiError && (err.code === "JOB_EXPIRED" || err.status === 404)) {
+          setIsExpired(true);
+          setJobStatus(null);
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Request failed");
         setJobId(null);
         setJobStatus(null);
-        stopPolling();
       }
     };
 
@@ -94,6 +154,8 @@ export const App: React.FC = () => {
   ) => {
     setError(null);
     setResult(null);
+    setSchema(null);
+    setIsExpired(false);
     setIsSubmitting(true);
     setFileName(file.name);
     setF1Average(chosenF1);
@@ -102,9 +164,9 @@ export const App: React.FC = () => {
       const createdJobId = await createAnalysisJob(file, targetColumn, chosenF1);
       setJobId(createdJobId);
       setJobStatus("queued");
-      setProgressMessage("Job submitted. Waiting for background ML worker...");
+      setProgressMessage("Queued");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to upload CSV.");
+      setError(err instanceof Error ? err.message : "Request failed");
     } finally {
       setIsSubmitting(false);
     }
@@ -119,66 +181,57 @@ export const App: React.FC = () => {
     setJobStatus(null);
     setProgressMessage("");
     setResult(null);
+    setSchema(null);
+    setIsExpired(false);
     setError(null);
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 transition-colors dark:bg-slate-950 dark:text-slate-100">
-      {/* Top Navbar */}
-      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/85 backdrop-blur dark:border-slate-800/80 dark:bg-slate-900/85">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3.5 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
-              <Cpu className="h-5 w-5" />
-            </div>
-            <div>
-              <h1 className="text-base font-extrabold tracking-tight text-slate-900 sm:text-lg dark:text-white">
-                AutoML CSV Analyzer
-              </h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Automated Problem Detection • Leak-Free Preprocessing • Multi-Model Leaderboard
-              </p>
-            </div>
-          </div>
-
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)]">
+      <header className="border-b border-[var(--border)] bg-[var(--surface)]">
+        <div className="mx-auto flex max-w-[880px] items-center justify-between px-4 py-3">
+          <span className="text-sm font-semibold tracking-tight text-[var(--fg)]">AutoML</span>
           <button
             type="button"
             onClick={() => setDarkMode(!darkMode)}
             data-testid="dark-mode-toggle"
-            aria-label="Toggle dark mode"
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            aria-label="Theme"
+            className="interactive-control inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
           >
-            {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-indigo-600" />}
-            <span className="hidden sm:inline">{darkMode ? "Light" : "Dark"} Mode</span>
+            {darkMode ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
           </button>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
-        {!jobId && !result && (
-          <div className="mx-auto max-w-4xl">
-            <div className="mb-7 text-center">
-              <h2 className="text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl dark:text-white">
-                Upload a CSV &amp; Find the Best ML Model Automatically
-              </h2>
-              <p className="mx-auto mt-2 max-w-2xl text-sm text-slate-600 dark:text-slate-400">
-                All preprocessing, train/test splitting, cross-validation, and hyperparameter tuning execute securely on the Python FastAPI backend.
-              </p>
+      <main className="mx-auto max-w-[880px] space-y-6 px-4 py-8">
+        {isExpired && (
+          <div data-testid="job-expired-card" className="card-surface flex items-center justify-between p-6">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--fg)]">
+              <AlertCircle size={16} strokeWidth={1.5} className="text-[var(--fg-muted)]" />
+              <span>Expired</span>
             </div>
-
-            <UploadPanel
-              onSubmit={handleStartJob}
-              externalError={error}
-              onClearExternalError={() => setError(null)}
-              isSubmitting={isSubmitting}
-            />
+            <button
+              type="button"
+              onClick={handleCancelOrReset}
+              className="interactive-control inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
+            >
+              <RotateCcw size={16} strokeWidth={1.5} />
+              <span>Reset</span>
+            </button>
           </div>
         )}
 
-        {jobId && (jobStatus === "queued" || jobStatus === "running") && !result && (
+        {!isExpired && !jobId && !result && (
+          <UploadPanel
+            onSubmit={handleStartJob}
+            externalError={error}
+            onClearExternalError={() => setError(null)}
+            isSubmitting={isSubmitting}
+          />
+        )}
+
+        {!isExpired && jobId && (jobStatus === "queued" || jobStatus === "running") && !result && (
           <ProgressPanel
-            jobId={jobId}
             fileName={fileName}
             status={jobStatus}
             progressMessage={progressMessage}
@@ -186,13 +239,21 @@ export const App: React.FC = () => {
           />
         )}
 
-        {result && (
-          <ResultDashboard
-            result={result}
-            fileName={fileName}
-            f1Average={f1Average}
-            onReset={handleCancelOrReset}
-          />
+        {!isExpired && result && (
+          <>
+            <ResultDashboard
+              result={result}
+              f1Average={f1Average}
+              onReset={handleCancelOrReset}
+            />
+            {jobId && schema && (
+              <PredictSection
+                jobId={jobId}
+                schema={schema}
+                onReset={handleCancelOrReset}
+              />
+            )}
+          </>
         )}
       </main>
     </div>

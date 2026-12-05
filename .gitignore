@@ -21,6 +21,9 @@ node_modules/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
+frontend/playwright-report/
+frontend/test-results/
 *.log
 npm-debug.log*
 
