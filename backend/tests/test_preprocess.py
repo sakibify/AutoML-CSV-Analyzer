@@ -53,7 +53,9 @@ def test_preprocessing_handles_missing_categoricals_datetimes_and_imbalance() ->
     assert np.all(np.isfinite(prepared.X_test))
     assert "mostly_null" in prepared.dropped_columns
     assert "const_col" in prepared.dropped_columns
-    assert "signup_date" in prepared.dropped_columns
+    assert "signup_date" not in prepared.dropped_columns
+    schema_names = [f["name"] for f in prepared.schema["features"]]
+    assert schema_names == ["num_feature", "plan", "city", "signup_date"]
     assert prepared.use_balanced_weights is True
     assert any("signup_date_month" in f or "signup_date_day" in f for f in prepared.feature_names)
 

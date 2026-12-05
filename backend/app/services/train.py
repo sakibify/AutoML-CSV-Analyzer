@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     ExtraTreesRegressor,
@@ -34,6 +35,7 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import KFold, RandomizedSearchCV, StratifiedKFold, cross_val_score
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVC, SVC
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
@@ -61,6 +63,42 @@ class JobTimeoutError(RuntimeError):
 
 class JobCancelledError(RuntimeError):
     """Raised when a user cancels an in-progress training job."""
+
+
+class DecodedClassifier(BaseEstimator, ClassifierMixin):
+    """Wrap a fitted integer-class classifier to expose string class labels and probabilities."""
+
+    def __init__(self, estimator: BaseEstimator, classes: list[str]) -> None:
+        self.estimator = estimator
+        self.classes = list(classes)
+        self.classes_ = np.asarray(self.classes, dtype=object)
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return True
+
+    def fit(self, X: np.ndarray, y: np.ndarray | None = None) -> DecodedClassifier:
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        indices = np.asarray(self.estimator.predict(X), dtype=int)
+        return np.asarray([self.classes[i] for i in indices], dtype=object)
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if hasattr(self.estimator, "predict_proba"):
+            return np.asarray(self.estimator.predict_proba(X), dtype=float)
+        if hasattr(self.estimator, "decision_function"):
+            scores = np.asarray(self.estimator.decision_function(X), dtype=float)
+            if scores.ndim == 1:
+                probs_pos = 1.0 / (1.0 + np.exp(-np.clip(scores, -50.0, 50.0)))
+                return np.column_stack([1.0 - probs_pos, probs_pos])
+            exp_scores = np.exp(scores - np.max(scores, axis=1, keepdims=True))
+            return exp_scores / np.sum(exp_scores, axis=1, keepdims=True)
+        preds = np.asarray(self.estimator.predict(X), dtype=int)
+        out = np.zeros((len(preds), len(self.classes)), dtype=float)
+        for row_idx, cls_idx in enumerate(preds):
+            if 0 <= cls_idx < len(self.classes):
+                out[row_idx, cls_idx] = 1.0
+        return out
 
 
 @dataclass(frozen=True)
@@ -173,10 +211,13 @@ def _build_classification_registry() -> dict[str, ModelSpec]:
                     random_state=42,
                 )
                 if ctx.n_train_rows <= 4000
-                else LinearSVC(
-                    class_weight="balanced" if ctx.use_balanced_weights else None,
-                    max_iter=2000,
-                    random_state=42,
+                else CalibratedClassifierCV(
+                    estimator=LinearSVC(
+                        class_weight="balanced" if ctx.use_balanced_weights else None,
+                        max_iter=2000,
+                        random_state=42,
+                    ),
+                    cv=3,
                 )
             ),
             param_distributions=lambda ctx: (
@@ -186,7 +227,7 @@ def _build_classification_registry() -> dict[str, ModelSpec]:
                     "gamma": ["scale", "auto"],
                 }
                 if ctx.n_train_rows <= 4000
-                else {"C": [0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0]}
+                else {"estimator__C": [0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0]}
             ),
         ),
     }
@@ -376,11 +417,13 @@ REGRESSION_MODELS = _build_regression_registry()
 
 @dataclass
 class TrainingSummary:
-    """Final ranked leaderboard, best model metrics, feature importances, and chart payloads."""
+    """Final ranked leaderboard, best model metrics, serving pipeline, and chart payloads."""
 
     best_model: dict[str, Any]
     leaderboard: list[dict[str, Any]]
     feature_importance: list[dict[str, Any]]
+    serving_pipeline: Pipeline
+    test_predictions: list[Any]
     confusion_matrix: dict[str, Any] | None = None
     predictions_sample: list[dict[str, float]] | None = None
     warnings: list[str] = field(default_factory=list)
@@ -814,6 +857,22 @@ def train_and_select_best(
             "Verify that your dataset does not contain target leakage (e.g., columns derived from the target)."
         )
 
+    if problem_type == "classification" and prepared.class_labels:
+        final_model: BaseEstimator = DecodedClassifier(best_estimator, prepared.class_labels)
+        test_predictions: list[Any] = [
+            prepared.class_labels[int(idx)] for idx in best_preds
+        ]
+    else:
+        final_model = best_estimator
+        test_predictions = [float(val) for val in best_preds]
+
+    serving_pipeline = Pipeline(
+        steps=[
+            ("preprocessor", prepared.pipeline),
+            ("model", final_model),
+        ]
+    )
+
     return TrainingSummary(
         best_model={
             "name": best_name,
@@ -822,6 +881,8 @@ def train_and_select_best(
         },
         leaderboard=leaderboard,
         feature_importance=feature_importance,
+        serving_pipeline=serving_pipeline,
+        test_predictions=test_predictions,
         confusion_matrix=cm_payload,
         predictions_sample=preds_sample,
         warnings=warnings,

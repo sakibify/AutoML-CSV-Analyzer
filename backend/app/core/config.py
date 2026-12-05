@@ -31,6 +31,8 @@ class Settings:
     model_timeout_seconds: int = 60
     job_retention_hours: int = 24
     worker_concurrency: int = 2
+    model_cache_size: int = 8
+    predict_rate_limit_per_minute: int = 60
     jobs_dir: Path = field(default_factory=_default_jobs_dir)
     cors_origins: list[str] = field(
         default_factory=lambda: [
@@ -64,6 +66,8 @@ def get_settings() -> Settings:
         model_timeout_seconds=int(os.getenv("MODEL_TIMEOUT_SECONDS", "60")),
         job_retention_hours=int(os.getenv("JOB_RETENTION_HOURS", "24")),
         worker_concurrency=int(os.getenv("WORKER_CONCURRENCY", "2")),
+        model_cache_size=int(os.getenv("MODEL_CACHE_SIZE", "8")),
+        predict_rate_limit_per_minute=int(os.getenv("PREDICT_RATE_LIMIT_PER_MINUTE", "60")),
         jobs_dir=Path(jobs_dir_env) if jobs_dir_env else _default_jobs_dir(),
         cors_origins=_parse_cors_origins(cors_env),
     )

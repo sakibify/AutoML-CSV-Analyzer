@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router as api_router
 from app.core.config import Settings, get_settings
 from app.services.jobs import JobManager
+from app.services.predict import PredictionService, SlidingWindowRateLimiter
 
 
 def create_app(custom_settings: Settings | None = None) -> FastAPI:
@@ -21,10 +22,16 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
-        manager = JobManager(settings=settings)
+        prediction_service = PredictionService(settings=settings)
+        manager = JobManager(settings=settings, on_evict=prediction_service.evict)
         manager.cleanup_expired_jobs()
         app_instance.state.settings = settings
         app_instance.state.job_manager = manager
+        app_instance.state.prediction_service = prediction_service
+        app_instance.state.predict_limiter = SlidingWindowRateLimiter(
+            max_requests=settings.predict_rate_limit_per_minute,
+            window_seconds=60.0,
+        )
         try:
             yield
         finally:

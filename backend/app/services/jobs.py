@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+import joblib
 
 from app.core.config import Settings
 from app.services.detect import (
@@ -21,51 +23,22 @@ from app.services.detect import (
     resolve_target_column,
     sanitize_filename,
 )
+from app.services.predict import (
+    JobExpiredError,
+    JobNotFoundError,
+    atomic_write_json,
+    check_and_handle_expiration,
+    collect_runtime_versions,
+    compute_file_hmac,
+    get_or_create_server_secret,
+    read_json,
+    record_expired_jobs,
+    resolve_job_dir_safe,
+)
 from app.services.preprocess import split_and_preprocess
 from app.services.train import JobCancelledError, JobTimeoutError, train_and_select_best
 
 JobStatus = Literal["queued", "running", "done", "failed"]
-
-
-_IO_LOCK = threading.RLock()
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically with Windows-safe retry around os.replace."""
-    with _IO_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
-        data = json.dumps(payload, indent=2, ensure_ascii=False)
-        tmp_path.write_text(data, encoding="utf-8")
-        last_err: PermissionError | None = None
-        for _ in range(10):
-            try:
-                os.replace(tmp_path, path)
-                return
-            except PermissionError as exc:
-                last_err = exc
-                time.sleep(0.02)
-        try:
-            path.write_text(data, encoding="utf-8")
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            if last_err is not None:
-                raise last_err
-
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    with _IO_LOCK:
-        if not path.exists():
-            return None
-        for _ in range(5):
-            try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except PermissionError:
-                time.sleep(0.015)
-            except Exception:
-                return None
-        return None
 
 
 class TaskRunnerBackend(Protocol):
@@ -103,19 +76,25 @@ class ThreadPoolTaskBackend:
 class JobManager:
     """Coordinates CSV job creation, status tracking, ML execution, and 24h cleanup."""
 
-    def __init__(self, settings: Settings, backend: TaskRunnerBackend | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        backend: TaskRunnerBackend | None = None,
+        on_evict: Callable[[str], None] | None = None,
+    ) -> None:
         self.settings = settings
         self.settings.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._backend = backend or ThreadPoolTaskBackend(max_workers=settings.worker_concurrency)
+        self._on_evict = on_evict
         self._cancelled_jobs: set[str] = set()
         self._active_jobs: set[str] = set()
         self._lock = threading.Lock()
 
+    def set_on_evict(self, callback: Callable[[str], None]) -> None:
+        self._on_evict = callback
+
     def job_dir(self, job_id: str) -> Path:
-        safe_id = "".join(ch for ch in job_id if ch.isalnum() or ch == "-")
-        if not safe_id or safe_id != job_id:
-            raise KeyError(f"Invalid job id: {job_id}")
-        return self.settings.jobs_dir / safe_id
+        return resolve_job_dir_safe(self.settings.jobs_dir, job_id)
 
     def cleanup_expired_jobs(self) -> int:
         """Delete job folders older than configured retention hours."""
@@ -123,7 +102,7 @@ class JobManager:
             return 0
 
         cutoff = time.time() - (self.settings.job_retention_hours * 3600)
-        removed = 0
+        removed_ids: list[str] = []
         for entry in self.settings.jobs_dir.iterdir():
             if not entry.is_dir():
                 continue
@@ -131,7 +110,7 @@ class JobManager:
                 if entry.name in self._active_jobs:
                     continue
 
-            meta = _read_json(entry / "meta.json")
+            meta = read_json(entry / "meta.json")
             created_epoch = (
                 float(meta["created_at_epoch"])
                 if meta and "created_at_epoch" in meta
@@ -139,8 +118,13 @@ class JobManager:
             )
             if created_epoch < cutoff:
                 shutil.rmtree(entry, ignore_errors=True)
-                removed += 1
-        return removed
+                removed_ids.append(entry.name)
+                if self._on_evict:
+                    self._on_evict(entry.name)
+
+        if removed_ids:
+            record_expired_jobs(self.settings.jobs_dir, removed_ids)
+        return len(removed_ids)
 
     def create_job_from_bytes(
         self,
@@ -176,7 +160,6 @@ class JobManager:
                 min_cols=self.settings.min_cols,
                 max_upload_bytes=self.settings.max_upload_bytes,
             )
-            # Validate requested target column up front if user specified one
             if target_column and target_column.strip():
                 resolve_target_column(df, target_column)
         except Exception:
@@ -184,7 +167,7 @@ class JobManager:
             raise
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        _atomic_write_json(
+        atomic_write_json(
             jdir / "meta.json",
             {
                 "job_id": job_id,
@@ -193,6 +176,7 @@ class JobManager:
                 "f1_average": f1_average,
                 "created_at": now_iso,
                 "created_at_epoch": time.time(),
+                "versions": collect_runtime_versions(),
             },
         )
         self._write_status(job_id, status="queued", progress="Job queued for analysis...", error=None)
@@ -221,7 +205,7 @@ class JobManager:
         jdir = self.job_dir(job_id)
         if not jdir.exists():
             return
-        _atomic_write_json(
+        atomic_write_json(
             jdir / "status.json",
             {
                 "status": status,
@@ -237,41 +221,54 @@ class JobManager:
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         """Request cancellation of a queued or running job."""
-        jdir = self.job_dir(job_id)
-        if not jdir.exists():
-            raise KeyError(f"Job '{job_id}' not found.")
+        try:
+            jdir = check_and_handle_expiration(self.settings, job_id)
+        except JobExpiredError:
+            if self._on_evict:
+                self._on_evict(job_id)
+            raise
 
         with self._lock:
-            self._cancelled_jobs.add(job_id)
+            self._cancelled_jobs.add(jdir.name)
 
         if isinstance(self._backend, ThreadPoolTaskBackend):
-            self._backend.cancel_queued(job_id)
+            self._backend.cancel_queued(jdir.name)
 
-        current = self.get_job(job_id)
+        current = self.get_job(jdir.name)
         if current["status"] in ("queued", "running"):
             self._write_status(
-                job_id,
+                jdir.name,
                 status="failed",
                 progress="Cancelled by user.",
                 error="Job was cancelled by user.",
             )
-        return self.get_job(job_id)
+        return self.get_job(jdir.name)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         """Read current status and (if completed) result payload for a job."""
-        jdir = self.job_dir(job_id)
-        if not jdir.exists():
-            raise KeyError(f"Job '{job_id}' not found.")
+        try:
+            jdir = check_and_handle_expiration(self.settings, job_id)
+        except JobExpiredError:
+            if self._on_evict:
+                self._on_evict(job_id)
+            raise
 
-        status_data = _read_json(jdir / "status.json") or {
+        status_data = read_json(jdir / "status.json") or {
             "status": "queued",
             "progress": "Initializing...",
             "error": None,
         }
-        result_data = _read_json(jdir / "result.json") if status_data.get("status") == "done" else None
+        result_data = read_json(jdir / "result.json") if status_data.get("status") == "done" else None
+        if isinstance(result_data, dict):
+            if "schema" not in result_data:
+                schema_data = read_json(jdir / "schema.json")
+                if schema_data is not None:
+                    result_data["schema"] = schema_data
+            if "predict_available" not in result_data:
+                result_data["predict_available"] = (jdir / "model.joblib").exists()
 
         return {
-            "job_id": job_id,
+            "job_id": jdir.name,
             "status": status_data.get("status", "queued"),
             "progress": status_data.get("progress", ""),
             "result": result_data,
@@ -340,6 +337,28 @@ class JobManager:
                 cancel_check=lambda: self.is_cancelled(job_id),
             )
 
+            jdir = self.job_dir(job_id)
+
+            # Persist model.joblib (unified preprocessor + fitted best model) and schema.json
+            model_path = jdir / "model.joblib"
+            tmp_model = jdir / f"model.{uuid.uuid4().hex[:8]}.tmp"
+            joblib.dump(summary.serving_pipeline, tmp_model)
+            os.replace(tmp_model, model_path)
+
+            atomic_write_json(jdir / "schema.json", prepared.schema)
+
+            versions = collect_runtime_versions()
+            secret = get_or_create_server_secret(self.settings.jobs_dir)
+            model_hmac = compute_file_hmac(secret, model_path)
+            existing_meta = read_json(jdir / "meta.json") or {
+                "job_id": job_id,
+                "created_at_epoch": time.time(),
+            }
+            existing_meta["versions"] = versions
+            existing_meta.update({k: v for k, v in versions.items()})
+            existing_meta["model_hmac"] = model_hmac
+            atomic_write_json(jdir / "meta.json", existing_meta)
+
             result_payload: dict[str, Any] = {
                 "problem_type": detection.problem_type,
                 "target_column": detection.target_column,
@@ -358,10 +377,11 @@ class JobManager:
                 "confusion_matrix": summary.confusion_matrix,
                 "predictions_sample": summary.predictions_sample,
                 "warnings": summary.warnings,
+                "schema": prepared.schema,
+                "predict_available": True,
             }
 
-            jdir = self.job_dir(job_id)
-            _atomic_write_json(jdir / "result.json", result_payload)
+            atomic_write_json(jdir / "result.json", result_payload)
             self._write_status(
                 job_id,
                 status="done",
