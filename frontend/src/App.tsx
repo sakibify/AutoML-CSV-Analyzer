@@ -186,8 +186,10 @@ export const App: React.FC = () => {
     setError(null);
   };
 
+  const isCenteredState = isExpired || (!jobId && !result);
+
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)]">
+    <div className="flex min-h-screen flex-col bg-[var(--bg)] text-[var(--fg)]">
       <header className="border-b border-[var(--border)] bg-[var(--surface)]">
         <div className="mx-auto flex max-w-[880px] items-center justify-between px-4 py-3">
           <span className="text-sm font-semibold tracking-tight text-[var(--fg)]">AutoML</span>
@@ -203,31 +205,39 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      <main className="mx-auto max-w-[880px] space-y-6 px-4 py-8">
+      <main
+        className={`mx-auto w-full max-w-[880px] flex-1 px-4 py-8 ${
+          isCenteredState ? "flex flex-col" : "space-y-6"
+        }`}
+      >
         {isExpired && (
-          <div data-testid="job-expired-card" className="card-surface flex items-center justify-between p-6">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--fg)]">
-              <AlertCircle size={16} strokeWidth={1.5} className="text-[var(--fg-muted)]" />
-              <span>Expired</span>
+          <div className="mx-auto my-auto w-full max-w-[680px]">
+            <div data-testid="job-expired-card" className="card-surface flex items-center justify-between p-6">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--fg)]">
+                <AlertCircle size={16} strokeWidth={1.5} className="text-[var(--fg-muted)]" />
+                <span>Expired</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelOrReset}
+                className="interactive-control inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
+              >
+                <RotateCcw size={16} strokeWidth={1.5} />
+                <span>Reset</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={handleCancelOrReset}
-              className="interactive-control inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-hover)]"
-            >
-              <RotateCcw size={16} strokeWidth={1.5} />
-              <span>Reset</span>
-            </button>
           </div>
         )}
 
         {!isExpired && !jobId && !result && (
-          <UploadPanel
-            onSubmit={handleStartJob}
-            externalError={error}
-            onClearExternalError={() => setError(null)}
-            isSubmitting={isSubmitting}
-          />
+          <div className="mx-auto my-auto w-full max-w-[680px]">
+            <UploadPanel
+              onSubmit={handleStartJob}
+              externalError={error}
+              onClearExternalError={() => setError(null)}
+              isSubmitting={isSubmitting}
+            />
+          </div>
         )}
 
         {!isExpired && jobId && (jobStatus === "queued" || jobStatus === "running") && !result && (
